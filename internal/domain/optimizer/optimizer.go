@@ -93,24 +93,21 @@ func (o *Optimizer) Optimize(req OptimizationRequest) (*OptimizationResult, erro
 		return nil, err
 	}
 
-	slotDuration := req.PriceSlots[0].Till.Sub(req.PriceSlots[0].From)
-	cycleDuration := req.Profile.GetDuration()
-	slotsNeeded := o.calculateSlotsNeeded(cycleDuration, slotDuration, len(req.PriceSlots))
-
 	now := o.calculateStartTime(req.StartAfter)
-	deadline := now.Add(time.Duration(req.MaxDelayHours) * time.Hour)
-
-	// Find best optimization window
-	bestResult := o.findBestWindow(req, slotsNeeded, slotDuration, cycleDuration, now, deadline)
-
-	if bestResult == nil {
-		return o.createImmediateResult(req, slotsNeeded, slotDuration, cycleDuration, now)
+	immediate, ok := o.calculateCostForWindow(req.Profile, req.PriceSlots, now)
+	if !ok {
+		// The caller can start immediately, but no full-cycle comparison is possible.
+		return nil, fmt.Errorf("no contiguous price coverage for full cycle starting at %s", now.Format(time.RFC3339))
 	}
 
-	// Calculate savings compared to immediate start
-	o.calculateSavings(bestResult, req, slotsNeeded, slotDuration, now)
-
-	return bestResult, nil
+	deadline := now.Add(time.Duration(req.MaxDelayHours) * time.Hour)
+	result := o.findBestWindow(req, now, deadline, immediate)
+	result.CurrentCost = immediate.EstimatedCost
+	result.Savings = immediate.EstimatedCost - result.EstimatedCost
+	if immediate.EstimatedCost > 0 {
+		result.SavingsPercent = result.Savings / immediate.EstimatedCost * 100
+	}
+	return result, nil
 }
 
 func (o *Optimizer) validateRequest(req OptimizationRequest) error {
@@ -120,15 +117,18 @@ func (o *Optimizer) validateRequest(req OptimizationRequest) error {
 	if req.Profile == nil {
 		return fmt.Errorf("device profile is required")
 	}
-	return nil
-}
-
-func (o *Optimizer) calculateSlotsNeeded(cycleDuration time.Duration, slotDuration time.Duration, availableSlots int) int {
-	slotsNeeded := int(math.Ceil(float64(cycleDuration) / float64(slotDuration)))
-	if slotsNeeded > availableSlots {
-		return availableSlots
+	if req.Profile.GetDuration() <= 0 || len(req.Profile.GetStageWeights()) == 0 {
+		return fmt.Errorf("positive cycle duration and stage weights are required")
 	}
-	return slotsNeeded
+	for i, slot := range req.PriceSlots {
+		if !slot.Till.After(slot.From) || math.IsNaN(slot.Price) || math.IsInf(slot.Price, 0) {
+			return fmt.Errorf("invalid price slot %d", i)
+		}
+		if i > 0 && slot.From.Before(req.PriceSlots[i-1].Till) {
+			return fmt.Errorf("price slots must be ordered and non-overlapping")
+		}
+	}
+	return nil
 }
 
 func (o *Optimizer) calculateStartTime(startAfter *time.Time) time.Time {
@@ -141,187 +141,93 @@ func (o *Optimizer) calculateStartTime(startAfter *time.Time) time.Time {
 
 func (o *Optimizer) findBestWindow(
 	req OptimizationRequest,
-	slotsNeeded int,
-	slotDuration time.Duration,
-	cycleDuration time.Duration,
 	now time.Time,
 	deadline time.Time,
+	best *OptimizationResult,
 ) *OptimizationResult {
-	var bestResult *OptimizationResult
-	bestWeightedCost := math.MaxFloat64
-
-	debug.Log("Finding best window: now=%s, deadline=%s, slotsNeeded=%d",
-		now.Format(time.RFC3339), deadline.Format(time.RFC3339), slotsNeeded)
-
-	for startIdx := 0; startIdx <= len(req.PriceSlots)-slotsNeeded; startIdx++ {
-		startSlot := req.PriceSlots[startIdx]
-
-		// Skip slots that are fully in the past (ended before now)
-		if startSlot.Till.Before(now) {
-			debug.Log("Skipping past slot %d: %s (ended before now)", startIdx, startSlot.Till.Format(time.RFC3339))
+	for _, slot := range req.PriceSlots {
+		if !slot.From.After(now) {
 			continue
 		}
-
-		// Clamp start time to now if slot started before now
-		startTime := startSlot.From
-		if startTime.Before(now) {
-			startTime = now
-		}
-
-		endTime := startTime.Add(cycleDuration)
-		if endTime.After(deadline) {
-			debug.Log("Stopping at slot %d: end time %s exceeds deadline", startIdx, endTime.Format(time.RFC3339))
+		if slot.From.Add(req.Profile.GetDuration()).After(deadline) {
 			break
 		}
-
-		result := o.calculateCostForWindow(
-			req.Profile,
-			req.PriceSlots[startIdx:startIdx+slotsNeeded],
-			slotDuration,
-		)
-		result.StartTime = startTime
-		result.EndTime = endTime
-
-		debug.Log("Evaluated slot %d: start=%s, weightedCost=%.4f, estimatedCost=%.4f",
-			startIdx, startSlot.From.Format(time.RFC3339), result.WeightedCost, result.EstimatedCost)
-
-		if result.WeightedCost < bestWeightedCost {
-			bestWeightedCost = result.WeightedCost
-			bestResult = result
-			debug.Log("New best result found at %s", startSlot.From.Format(time.RFC3339))
+		result, ok := o.calculateCostForWindow(req.Profile, req.PriceSlots, slot.From)
+		if ok && result.WeightedCost < best.WeightedCost {
+			best = result
 		}
 	}
-
-	if bestResult != nil {
-		debug.Log("Final best window: start=%s, weightedCost=%.4f",
-			bestResult.StartTime.Format(time.RFC3339), bestResult.WeightedCost)
-	}
-
-	return bestResult
+	return best
 }
 
-func (o *Optimizer) createImmediateResult(
-	req OptimizationRequest,
-	slotsNeeded int,
-	slotDuration time.Duration,
-	cycleDuration time.Duration,
-	now time.Time,
-) (*OptimizationResult, error) {
-	firstValidIdx := o.findFirstValidSlot(req.PriceSlots, now)
-	slotsToUse := slotsNeeded
-	if firstValidIdx+slotsToUse > len(req.PriceSlots) {
-		slotsToUse = len(req.PriceSlots) - firstValidIdx
-	}
-
-	result := o.calculateCostForWindow(
-		req.Profile,
-		req.PriceSlots[firstValidIdx:firstValidIdx+slotsToUse],
-		slotDuration,
-	)
-	slotStart := req.PriceSlots[firstValidIdx].From
-	if slotStart.Before(now) {
-		slotStart = now
-	}
-	result.StartTime = slotStart
-	result.EndTime = slotStart.Add(cycleDuration)
-	result.CurrentCost = result.EstimatedCost
-	result.Savings = 0
-	result.SavingsPercent = 0
-
-	return result, nil
-}
-
-func (o *Optimizer) findFirstValidSlot(slots []pricing.PriceSlot, now time.Time) int {
-	for i, slot := range slots {
-		if !slot.Till.Before(now) {
-			return i
+// coveredCycleSlots clips published intervals to the cycle without filling gaps.
+func coveredCycleSlots(slots []pricing.PriceSlot, from, till time.Time) ([]pricing.PriceSlot, bool) {
+	cursor := from
+	var covered []pricing.PriceSlot
+	for _, slot := range slots {
+		if !slot.Till.After(cursor) {
+			continue
+		}
+		if slot.From.After(cursor) {
+			return nil, false
+		}
+		slot.From = cursor
+		if slot.Till.After(till) {
+			slot.Till = till
+		}
+		covered = append(covered, slot)
+		cursor = slot.Till
+		if cursor.Equal(till) {
+			return covered, true
 		}
 	}
-	return 0
+	return nil, false
 }
 
-func (o *Optimizer) calculateSavings(
-	result *OptimizationResult,
-	req OptimizationRequest,
-	slotsNeeded int,
-	slotDuration time.Duration,
-	now time.Time,
-) {
-	firstValidIdx := o.findFirstValidSlot(req.PriceSlots, now)
-
-	if firstValidIdx+slotsNeeded <= len(req.PriceSlots) {
-		immediateResult := o.calculateCostForWindow(
-			req.Profile,
-			req.PriceSlots[firstValidIdx:firstValidIdx+slotsNeeded],
-			slotDuration,
-		)
-		result.CurrentCost = immediateResult.EstimatedCost
-		result.Savings = immediateResult.EstimatedCost - result.EstimatedCost
-
-		if immediateResult.EstimatedCost > 0 {
-			result.SavingsPercent = (result.Savings / immediateResult.EstimatedCost) * 100.0
-		}
-	}
-}
-
-// calculateCostForWindow calculates weighted cost for a specific time window
+// calculateCostForWindow integrates exact overlap over equal-duration stages.
 func (o *Optimizer) calculateCostForWindow(
 	profile DeviceProfile,
 	slots []pricing.PriceSlot,
-	slotDuration time.Duration,
-) *OptimizationResult {
-
+	start time.Time,
+) (*OptimizationResult, bool) {
+	duration := profile.GetDuration()
+	end := start.Add(duration)
+	covered, ok := coveredCycleSlots(slots, start, end)
+	if !ok {
+		return nil, false
+	}
+	result := &OptimizationResult{StartTime: start, EndTime: end}
 	weights := profile.GetStageWeights()
-	powerKW := profile.GetPowerKW()
-	numStages := len(weights)
-
-	slotsPerStage := float64(len(slots)) / float64(numStages)
-
-	var weightedCost float64
-	var totalCost float64
-	var allocations []StageAllocation
-
+	stageStart := start
 	for stageIdx, weight := range weights {
-		// Determine which slots belong to this stage
-		stageStartSlot := int(float64(stageIdx) * slotsPerStage)
-		stageEndSlot := int(float64(stageIdx+1) * slotsPerStage)
-
-		if stageEndSlot > len(slots) {
-			stageEndSlot = len(slots)
-		}
-
-		// Collect slots for this stage
-		stageSlots := slots[stageStartSlot:stageEndSlot]
-
-		// Calculate average price for this stage
-		var stagePrice float64
-		for _, slot := range stageSlots {
-			stagePrice += slot.Price
-		}
-		if len(stageSlots) > 0 {
-			stagePrice /= float64(len(stageSlots))
-		}
-
-		// Calculate costs
-		stageDuration := float64(len(stageSlots)) * slotDuration.Hours()
-		stageCost := stagePrice * powerKW * stageDuration
-
-		totalCost += stageCost
-		weightedCost += stageCost * weight // Weight important stages more heavily
-
-		allocations = append(allocations, StageAllocation{
-			StageIndex: stageIdx,
-			Slots:      stageSlots,
-			Weight:     weight,
-			StageCost:  stageCost,
-		})
+		stageEnd := start.Add(duration * time.Duration(stageIdx+1) / time.Duration(len(weights)))
+		allocation := cycleStageAllocation(covered, stageStart, stageEnd, profile.GetPowerKW())
+		allocation.StageIndex = stageIdx
+		allocation.Weight = weight
+		result.EstimatedCost += allocation.StageCost
+		result.WeightedCost += allocation.StageCost * weight
+		result.SlotAllocations = append(result.SlotAllocations, allocation)
+		stageStart = stageEnd
 	}
+	return result, true
+}
 
-	return &OptimizationResult{
-		EstimatedCost:   totalCost,
-		WeightedCost:    weightedCost,
-		SlotAllocations: allocations,
+func cycleStageAllocation(slots []pricing.PriceSlot, from, till time.Time, powerKW float64) StageAllocation {
+	var allocation StageAllocation
+	for _, slot := range slots {
+		if !slot.Till.After(from) || !slot.From.Before(till) {
+			continue
+		}
+		if slot.From.Before(from) {
+			slot.From = from
+		}
+		if slot.Till.After(till) {
+			slot.Till = till
+		}
+		allocation.Slots = append(allocation.Slots, slot)
+		allocation.StageCost += slot.Price * powerKW * slot.Till.Sub(slot.From).Hours()
 	}
+	return allocation
 }
 
 // ShouldDelay determines if delaying is worth it based on dynamic threshold

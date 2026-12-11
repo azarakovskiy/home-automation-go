@@ -150,10 +150,11 @@ func (c *Dishwasher) handleScheduleRequest(service *ga.Service, state ga.State, 
 	if err != nil {
 		log.Printf("ERROR: Failed to get prices: %v", err)
 		log.Printf("Starting dishwasher immediately (no price data available)")
-		if err := c.controller.StartDishwasher(); err != nil {
+		if err := c.startImmediately(); err != nil {
 			log.Printf("ERROR: Failed to start: %v", err)
+			return
 		}
-		c.announceImmediateStart(time.Now(), 0)
+		c.announceImmediateStart(time.Now())
 		return
 	}
 
@@ -169,10 +170,11 @@ func (c *Dishwasher) handleScheduleRequest(service *ga.Service, state ga.State, 
 	if err != nil {
 		log.Printf("ERROR: Optimization failed: %v", err)
 		log.Printf("Starting dishwasher immediately (optimization failed)")
-		if err := c.controller.StartDishwasher(); err != nil {
+		if err := c.startImmediately(); err != nil {
 			log.Printf("ERROR: Failed to start: %v", err)
+			return
 		}
-		c.announceImmediateStart(time.Now(), 0)
+		c.announceImmediateStart(time.Now())
 		return
 	}
 
@@ -187,37 +189,27 @@ func (c *Dishwasher) handleScheduleRequest(service *ga.Service, state ga.State, 
 	log.Printf("  Cost: €%.2f (vs €%.2f now)", result.EstimatedCost, result.CurrentCost)
 	log.Printf("  Savings: €%.2f (%.1f%%)", result.Savings, result.SavingsPercent)
 
-	// Check if it's night time - if so, accept any savings (no threshold)
-	isNight, err := c.IsNightMode()
-	if err != nil {
-		log.Printf("WARNING: Failed to check daytime mode: %v", err)
-		isNight = false // Default to normal threshold logic
-	}
-
-	// Decide: start now or delay?
+	// Use the selected time limit as permission to wait for a cheaper cycle.
+	// The current house mode must not override that request.
 	delayDuration := time.Until(result.StartTime)
-	shouldDelay := c.shouldDelayStart(result, request.MaxDelayHours, isNight, delayDuration)
+	shouldDelay := c.shouldDelayStart(result, request.MaxDelayHours, delayDuration)
 
 	if !shouldDelay {
-		// Get dynamic threshold for logging
-		threshold := c.optimizer.CalculateDynamicThreshold(request.MaxDelayHours)
-		log.Printf("Starting immediately (savings %.1f%% below threshold of %.1f%% for %dh delay)",
-			result.SavingsPercent, threshold, request.MaxDelayHours)
+		log.Printf("Starting immediately (no cheaper cycle at least 5 minutes later within the selected time limit)")
 
 		// Start immediately
-		if err := c.controller.StartDishwasher(); err != nil {
+		if err := c.startImmediately(); err != nil {
 			log.Printf("ERROR: Failed to start: %v", err)
 			return
 		}
 
-		c.announceImmediateStart(time.Now(), result.SavingsPercent)
+		c.announceImmediateStart(time.Now())
 		return
 	}
 
 	// Schedule delayed start
-	threshold := c.optimizer.CalculateDynamicThreshold(request.MaxDelayHours)
-	log.Printf("Delaying start by %d minutes (savings %.1f%% meets threshold of %.1f%% for %dh delay)",
-		int(delayDuration.Minutes()), result.SavingsPercent, threshold, request.MaxDelayHours)
+	log.Printf("Delaying start by %d minutes (cycle costs €%.4f less within the %dh time limit)",
+		int(delayDuration.Minutes()), result.Savings, request.MaxDelayHours)
 
 	// Initialize dishwasher NOW (socket on, wait 5s, socket off)
 	// This allows user to set the mode, then we wait until optimal time to turn it back on
@@ -243,6 +235,17 @@ func (c *Dishwasher) handleScheduleRequest(service *ga.Service, state ga.State, 
 
 	// Announce delayed start via TTS
 	c.announceDelayedStart(result.StartTime, result.SavingsPercent)
+}
+
+// startImmediately retires an older delayed request before replacing it.
+func (c *Dishwasher) startImmediately() error {
+	if c.pendingSchedule != nil {
+		if err := c.stateManager.ClearSchedule(); err != nil {
+			return fmt.Errorf("clear replaced dishwasher schedule: %w", err)
+		}
+		c.pendingSchedule = nil
+	}
+	return c.controller.StartDishwasher()
 }
 
 // checkPendingStart runs periodically via interval to check if it's time to start
@@ -310,17 +313,14 @@ func (c *Dishwasher) announceDelayedStart(startTime time.Time, savingsPercent fl
 }
 
 // announceImmediateStart fires a notification event when we decide to start right away
-func (c *Dishwasher) announceImmediateStart(startTime time.Time, savingsPercent float64) {
+func (c *Dishwasher) announceImmediateStart(startTime time.Time) {
 	if c.notificationService == nil {
 		return
 	}
 
 	timeStr := timeformat.ForSpeech(startTime)
 
-	message := fmt.Sprintf(
-		"Dishwasher starts now, saving %.0f percent on electricity!",
-		savingsPercent,
-	)
+	message := "Dishwasher starts now."
 
 	event := hanotifications.Event{
 		Device:  "dishwasher",
@@ -329,7 +329,7 @@ func (c *Dishwasher) announceImmediateStart(startTime time.Time, savingsPercent 
 		Data: map[string]interface{}{
 			"start_time":      startTime.Format("15:04"),
 			"start_time_text": timeStr,
-			"savings_percent": savingsPercent,
+			"savings_percent": float64(0),
 		},
 	}
 
@@ -368,26 +368,17 @@ func (c *Dishwasher) announceCancellation(schedule *PendingSchedule, reason stri
 	}
 }
 
-// shouldDelayStart determines if we should delay the start based on savings and night mode
+// shouldDelayStart accepts any cheaper cycle within the requested time limit.
 func (c *Dishwasher) shouldDelayStart(
 	result *optimizer.OptimizationResult,
 	maxDelayHours int,
-	isNight bool,
 	delayDuration time.Duration,
 ) bool {
 	// Need at least 5 minutes of delay to be worth it
-	if delayDuration < 5*time.Minute {
+	if maxDelayHours <= 0 || delayDuration < 5*time.Minute {
 		return false
 	}
-
-	if isNight && result.SavingsPercent > 0 {
-		// Night mode: accept any positive savings
-		log.Printf("Night mode: accepting any positive savings (%.1f%%)", result.SavingsPercent)
-		return true
-	}
-
-	// Normal mode: use dynamic threshold
-	return c.optimizer.ShouldDelay(result, maxDelayHours)
+	return result.CurrentCost > result.EstimatedCost
 }
 
 // cancelPendingSchedule clears local + HA state for a pending run

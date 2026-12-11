@@ -27,6 +27,7 @@ func TestOptimizer_Optimize_SimpleCase(t *testing.T) {
 
 	// Create test price slots - prices decrease over time
 	now := time.Now().Truncate(time.Hour)
+	cycleTestClock(t, now)
 	slots := []pricing.PriceSlot{
 		{From: now, Till: now.Add(time.Hour), Price: 0.30},
 		{From: now.Add(time.Hour), Till: now.Add(2 * time.Hour), Price: 0.25},
@@ -76,6 +77,7 @@ func TestOptimizer_Optimize_WeightedStages(t *testing.T) {
 
 	// Use future times to avoid "now" comparison issues
 	baseTime := time.Now().Add(1 * time.Hour).Truncate(time.Hour)
+	cycleTestClock(t, baseTime)
 	slots := []pricing.PriceSlot{
 		{From: baseTime, Till: baseTime.Add(time.Hour), Price: 0.30},                        // High price
 		{From: baseTime.Add(time.Hour), Till: baseTime.Add(2 * time.Hour), Price: 0.20},     // Low price
@@ -128,6 +130,7 @@ func TestOptimizer_Optimize_RespectDeadline(t *testing.T) {
 
 	// Use future times to avoid "now" comparison issues
 	baseTime := time.Now().Add(1 * time.Hour).Truncate(time.Hour)
+	cycleTestClock(t, baseTime)
 	slots := []pricing.PriceSlot{
 		{From: baseTime, Till: baseTime.Add(time.Hour), Price: 0.30},
 		{From: baseTime.Add(time.Hour), Till: baseTime.Add(2 * time.Hour), Price: 0.25},
@@ -145,8 +148,7 @@ func TestOptimizer_Optimize_RespectDeadline(t *testing.T) {
 		minSavingsPercent: 5.0,
 	}
 
-	// Only allow 3 hours max delay from baseTime
-	// This means the cycle must complete within baseTime + 3h + 2h (duration) = baseTime + 5h
+	// The cycle must finish within 3 hours of baseTime.
 	result, err := optimizer.Optimize(OptimizationRequest{
 		Profile:       profile,
 		PriceSlots:    slots,
@@ -158,15 +160,8 @@ func TestOptimizer_Optimize_RespectDeadline(t *testing.T) {
 	}
 
 	deadline := baseTime.Add(3 * time.Hour)
-	// The cycle must START before or at the deadline
-	if result.StartTime.After(deadline) {
-		t.Errorf("Start time %v exceeds deadline %v", result.StartTime, deadline)
-	}
-
-	// And the cycle must complete within reasonable bounds
-	maxEndTime := deadline.Add(2 * time.Hour) // deadline + cycle duration
-	if result.EndTime.After(maxEndTime) {
-		t.Errorf("End time %v exceeds max allowed end time %v", result.EndTime, maxEndTime)
+	if result.EndTime.After(deadline) {
+		t.Errorf("End time %v exceeds finish deadline %v", result.EndTime, deadline)
 	}
 }
 
@@ -196,23 +191,9 @@ func TestOptimizer_Optimize_InsufficientSlots(t *testing.T) {
 		MaxDelayHours: 2,
 	})
 
-	// Should NOT error - instead should return immediate start with available data
-	if err != nil {
-		t.Fatalf("Expected no error for insufficient slots, got: %v", err)
-	}
-
-	// Should have zero savings (no optimization possible)
-	if result.Savings != 0 {
-		t.Errorf("Expected zero savings, got %.2f", result.Savings)
-	}
-
-	if result.SavingsPercent != 0 {
-		t.Errorf("Expected zero savings percent, got %.2f", result.SavingsPercent)
-	}
-
-	// Should start immediately (at the first available slot)
-	if !result.StartTime.Equal(now) {
-		t.Errorf("Expected immediate start at %v, got %v", now, result.StartTime)
+	// Let the caller use its immediate fallback without a partial-cycle estimate.
+	if err == nil || result != nil {
+		t.Fatalf("Expected missing-coverage error and no estimate, got result=%+v, error=%v", result, err)
 	}
 }
 
@@ -221,6 +202,7 @@ func TestOptimizer_Optimize_FifteenMinuteSlots(t *testing.T) {
 
 	// Test with 15-minute intervals
 	now := time.Now().Truncate(15 * time.Minute)
+	cycleTestClock(t, now)
 	var slots []pricing.PriceSlot
 	prices := []float64{0.30, 0.28, 0.25, 0.22, 0.20, 0.18, 0.21, 0.24}
 
@@ -562,21 +544,9 @@ func TestOptimizer_Optimize_GracefulDegradation(t *testing.T) {
 		MaxDelayHours: 3,
 	})
 
-	// Should succeed without error
-	if err != nil {
-		t.Fatalf("Expected graceful degradation, got error: %v", err)
-	}
-
-	// Should optimize with available data (2 slots instead of 4)
-	// When cycle doesn't fit deadline, fallback to immediate start at first available slot
-	expectedStart := now
-	if !result.StartTime.Equal(expectedStart) {
-		t.Errorf("Expected immediate start at %v, got %v", expectedStart, result.StartTime)
-	}
-
-	// Should have some cost calculated based on available slots
-	if result.EstimatedCost <= 0 {
-		t.Error("Expected positive estimated cost")
+	// Partial prices cannot represent the cost of the full cycle.
+	if err == nil || result != nil {
+		t.Fatalf("Expected missing-coverage error for caller fallback, got result=%+v, error=%v", result, err)
 	}
 }
 
@@ -1242,10 +1212,11 @@ func TestOptimizer_ActiveSlotSelectedWhenCheapest(t *testing.T) {
 	if result.StartTime.Before(now) {
 		t.Errorf("StartTime %v is before now %v — active slot was skipped", result.StartTime, now)
 	}
-	// Should pick the active cheap slot (0.10), not the expensive future one (0.30)
-	if result.EstimatedCost > 0.15 {
-		t.Errorf("expected cost ≈ 0.10 (active cheap slot), got %.4f", result.EstimatedCost)
+	// Half an hour at each price is cheaper than an hour at the future price.
+	if !result.StartTime.Equal(now) {
+		t.Errorf("expected active-slot start %v, got %v", now, result.StartTime)
 	}
+	assertCycleCost(t, "estimated cost", result.EstimatedCost, (0.10+0.30)/2)
 }
 
 func TestOptimizer_SavingsUseActiveSlotBaseline(t *testing.T) {
@@ -1277,11 +1248,8 @@ func TestOptimizer_SavingsUseActiveSlotBaseline(t *testing.T) {
 	if result.StartTime.Before(base.Add(time.Hour)) {
 		t.Errorf("expected start at 15:00 (cheap slot), got %v", result.StartTime)
 	}
-	// Bug fix: CurrentCost baseline must use active slot (0.30), not next slot (0.15)
-	// With 1 kW power and 1h duration: cost = price * kW * h
-	if result.CurrentCost < 0.25 {
-		t.Errorf("expected CurrentCost ≈ 0.30 (active slot price), got %.4f — wrong baseline slot", result.CurrentCost)
-	}
+	// The baseline includes the remaining half-hour at each published price.
+	assertCycleCost(t, "current cost", result.CurrentCost, (0.30+0.15)/2)
 	if result.Savings <= 0 {
 		t.Errorf("expected positive savings, got %.4f", result.Savings)
 	}

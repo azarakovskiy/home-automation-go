@@ -13,7 +13,7 @@ func TestAnnounceImmediateStart(t *testing.T) {
 
 	startTime := time.Date(2025, time.October, 12, 21, 0, 0, 0, time.UTC)
 
-	d.announceImmediateStart(startTime, 12)
+	d.announceImmediateStart(startTime)
 
 	event, ok := notifier.LastEvent()
 	if !ok {
@@ -32,7 +32,7 @@ func TestAnnounceImmediateStart(t *testing.T) {
 		t.Fatalf("unexpected speech time: %v", got)
 	}
 
-	if got := event.Data["savings_percent"]; got != float64(12) {
+	if got := event.Data["savings_percent"]; got != float64(0) {
 		t.Fatalf("unexpected savings metadata: %v", got)
 	}
 
@@ -40,7 +40,7 @@ func TestAnnounceImmediateStart(t *testing.T) {
 		t.Fatalf("unexpected message: %s", event.Message)
 	}
 
-	if !strings.Contains(event.Message, "saving 12 percent") {
-		t.Fatalf("expected savings in message, got: %s", event.Message)
+	if strings.Contains(event.Message, "saving") {
+		t.Fatalf("immediate start must not claim savings from a rejected delayed run: %s", event.Message)
 	}
 }
